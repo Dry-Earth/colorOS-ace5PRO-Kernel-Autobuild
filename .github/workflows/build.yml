@@ -34,6 +34,14 @@ on:
         description: "变体名，用于文件名和 Release tag"
         required: false
         default: "full"
+      apatch_tag:
+        description: "APatch Release tag（需与 KernelPatch 版本匹配）"
+        required: false
+        default: "11307"
+      modules_ref:
+        description: "可选：覆盖 profile.modules.ref（推荐固定为 40 位 commit）"
+        required: false
+        default: ""
       enable_droidspaces:
         description: "Droidspaces（SYSVIPC kABI 补丁）"
         type: boolean
@@ -93,6 +101,8 @@ env:
   BOOT_URL: ${{ inputs.boot_url }}
   BOOT_SHA256: ${{ inputs.boot_sha256 }}
   SOURCE_REF_INPUT: ${{ inputs.source_ref }}
+  MODULES_REF_INPUT: ${{ inputs.modules_ref }}
+  APATCH_RELEASE_TAG: ${{ inputs.apatch_tag }}
   ENABLE_DROIDSPACES: ${{ inputs.enable_droidspaces }}
   ENABLE_CGROUP_LIMITS: ${{ inputs.enable_cgroup_limits }}
   ENABLE_NTSYNC: ${{ inputs.enable_ntsync }}
@@ -132,7 +142,7 @@ jobs:
           df -h
 
       - name: Checkout build repo
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
 
@@ -163,6 +173,8 @@ jobs:
           echo "boot sha256: ${actual}"
           if [ -n "${BOOT_SHA256}" ]; then
             echo "${BOOT_SHA256}  bootwork/stock-boot.img" | sha256sum -c -
+          else
+            echo "::warning::boot_sha256 not provided; boot image integrity is not pinned"
           fi
           ls -lh bootwork/stock-boot.img
 
@@ -207,10 +219,14 @@ jobs:
           echo "checked out ${SOURCE_REPO} @ ${SOURCE_REF}"
 
       - name: Overlay vendor kernel sources
+        id: vendor_modules
         run: |
           set -euxo pipefail
           mod_repo="$(jq -r '.modules.repo // empty' "profiles/${PROFILE}.json")"
           mod_ref="$(jq -r '.modules.ref // empty' "profiles/${PROFILE}.json")"
+          if [ -n "${MODULES_REF_INPUT}" ]; then
+            mod_ref="${MODULES_REF_INPUT}"
+          fi
           test -n "${mod_repo}" && test -n "${mod_ref}" \
             || { echo "::error::profile has no modules.repo/modules.ref"; exit 1; }
 
@@ -230,6 +246,12 @@ jobs:
             kernel_platform/qcom/opensource/devicetree
           git -C ws/modules fetch -q --depth 1 --filter=blob:none --no-tags origin "${mod_ref}"
           git -C ws/modules checkout -q FETCH_HEAD
+          mod_commit="$(git -C ws/modules rev-parse HEAD)"
+          if printf '%s' "${mod_ref}" | grep -Eq '^[0-9a-f]{40}$'; then
+            test "${mod_commit}" = "${mod_ref}"
+          else
+            echo "::warning::modules.ref '${mod_ref}' is not a pinned commit; resolved to ${mod_commit}"
+          fi
 
           mkdir -p ws/vendor ws/kernel_platform/qcom/opensource
           cp -a ws/modules/vendor/. ws/vendor/
@@ -241,7 +263,12 @@ jobs:
           test -f ws/vendor/qcom/opensource/display-drivers/oplus/common/trackpoint/oplus_trackpoint_report.h
           test -d ws/kernel_platform/qcom/opensource/devicetree/qcom
           test -f ws/kernel_platform/kernel/kernel/oplus_cpu/Kconfig
-          echo "vendor overlay ready"
+          {
+            echo "modules_repo=${mod_repo}"
+            echo "modules_requested_ref=${mod_ref}"
+            echo "modules_commit=${mod_commit}"
+          } >> "${GITHUB_OUTPUT}"
+          echo "vendor overlay ready (${mod_repo} @ ${mod_commit})"
 
       - name: Verify source version matches boot.img
         run: |
@@ -249,8 +276,13 @@ jobs:
           cd ws/kernel_platform/kernel
           source_version="$(awk '/^VERSION =/{v=$3} /^PATCHLEVEL =/{p=$3} /^SUBLEVEL =/{s=$3} END{print v"."p"."s}' Makefile)"
           boot_version="$(python3 -c 'import json;print(json.load(open("../../../bootwork/boot-meta.json"))["base_version"])')"
-          echo "source=${source_version} boot=${boot_version}"
+          expected_version="$(jq -r '.boot.expected_version // empty' "${GITHUB_WORKSPACE}/profiles/${PROFILE}.json")"
+          echo "source=${source_version} boot=${boot_version} profile_expected=${expected_version}"
           test "${source_version}" = "${boot_version}"
+          if [ -n "${expected_version}" ] && [ "${boot_version}" != "${expected_version}" ]; then
+            echo "::error::boot kernel version ${boot_version} does not match profile expected_version ${expected_version}"
+            exit 1
+          fi
           test -f include/linux/sched.h
           test -f fs/Kconfig
 
@@ -262,10 +294,22 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
+          KERNEL_TREE=ws/kernel_platform/kernel
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "${rc}" -ne 0 ]; then
+              echo "::warning::Droidspaces step failed (rc=${rc}); rolling back this step only"
+              bash scripts/kernel_rollback.sh "${KERNEL_TREE}" || true
+            fi
+            exit "${rc}"
+          }
+          trap cleanup EXIT
           gh api "repos/ravindu644/Droidspaces-OSS/contents/Documentation/resources/kernel-patches/GKI/below-kernel-6.12/001.GKI-below-6.12-fix_sysvipc_kabi_6_7_8.patch?ref=${DROIDSPACES_COMMIT}" \
             -H "Accept: application/vnd.github.raw" > /tmp/droidspaces.patch
-          bash scripts/try_patch.sh ws/kernel_platform/kernel /tmp/droidspaces.patch droidspaces
-          grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' ws/kernel_platform/kernel/include/linux/sched.h
+          bash scripts/try_patch.sh "${KERNEL_TREE}" /tmp/droidspaces.patch droidspaces
+          grep -q 'ANDROID_KABI_USE(6, struct sysv_sem sysvsem)' "${KERNEL_TREE}/include/linux/sched.h"
+          bash scripts/kernel_snapshot.sh "${KERNEL_TREE}" "feat: droidspaces SYSVIPC kABI patch"
 
       - name: Apply cgroup limits kABI patch (experimental)
         id: feat_cgroup
@@ -275,25 +319,34 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
+          KERNEL_TREE=ws/kernel_platform/kernel
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "${rc}" -ne 0 ]; then
+              echo "::warning::cgroup limits step failed (rc=${rc}); rolling back this step only"
+              bash scripts/kernel_rollback.sh "${KERNEL_TREE}" || true
+            fi
+            exit "${rc}"
+          }
+          trap cleanup EXIT
           gh api "repos/${CGROUP_KABI_REPO}/contents/cgroup_limits/fix_cgroup_limits_kabi_6.6.89.patch?ref=${CGROUP_KABI_COMMIT}" \
             -H "Accept: application/vnd.github.raw" > /tmp/cgroup-kabi.patch
-          if grep -q 'CGROUP_SUBSYS_COUNT_ACTIVE' /tmp/cgroup-kabi.patch; then
-            set +e
-            python3 scripts/apply_cgroup_kabi_patch.py ws/kernel_platform/kernel /tmp/cgroup-kabi.patch
-            rc=$?
-            if [ "${rc}" -ne 0 ]; then
-              echo "::warning::cgroup limits patch does not apply to this tree; feature disabled"
-              git -C ws/kernel_platform/kernel checkout -- . || true
-              git -C ws/kernel_platform/kernel clean -fd || true
-              exit 1
-            fi
-            set -e
-            grep -q 'pids_cgrp_id' ws/kernel_platform/kernel/include/linux/cgroup-defs.h
-            grep -q 'cfs_rq_bandwidth' ws/kernel_platform/kernel/kernel/sched/sched.h
-          else
+          if ! grep -q 'CGROUP_SUBSYS_COUNT_ACTIVE' /tmp/cgroup-kabi.patch; then
             echo "::warning::unexpected cgroup patch content; feature disabled"
             exit 1
           fi
+          set +e
+          python3 scripts/apply_cgroup_kabi_patch.py "${KERNEL_TREE}" /tmp/cgroup-kabi.patch
+          rc=$?
+          set -e
+          if [ "${rc}" -ne 0 ]; then
+            echo "::warning::cgroup limits patch does not apply to this tree; feature disabled"
+            exit 1
+          fi
+          grep -q 'pids_cgrp_id' "${KERNEL_TREE}/include/linux/cgroup-defs.h"
+          grep -q 'cfs_rq_bandwidth' "${KERNEL_TREE}/kernel/sched/sched.h"
+          bash scripts/kernel_snapshot.sh "${KERNEL_TREE}" "feat: cgroup limits kABI patch"
 
       - name: Apply NTsync driver patch
         id: feat_ntsync
@@ -303,6 +356,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
+          KERNEL_TREE=ws/kernel_platform/kernel
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "${rc}" -ne 0 ]; then
+              echo "::warning::NTsync step failed (rc=${rc}); rolling back this step only"
+              bash scripts/kernel_rollback.sh "${KERNEL_TREE}" || true
+            fi
+            exit "${rc}"
+          }
+          trap cleanup EXIT
           base="repos/${NTSYNC_REPO}/contents/NTsync"
           gh api "${base}/ntsync_base.patch?ref=${NTSYNC_COMMIT}" \
             -H "Accept: application/vnd.github.raw" > /tmp/ntsync-base.patch
@@ -312,27 +376,22 @@ jobs:
           grep -q 'NTSYNC_TYPE_SEM' /tmp/ntsync-base.patch
           printf '\n' >> /tmp/ntsync-base.patch
           printf '\n' >> /tmp/ntsync-compat.patch
-          if [ -e ws/kernel_platform/kernel/drivers/misc/ntsync.c ]; then
+          if [ -e "${KERNEL_TREE}/drivers/misc/ntsync.c" ]; then
             echo "NTsync already present"
             exit 0
           fi
-          set +e
-          ( cd ws/kernel_platform/kernel && patch -p1 --forward --dry-run < /tmp/ntsync-base.patch >/dev/null 2>&1 ) &&
-          ( cd ws/kernel_platform/kernel && patch -p1 --forward --dry-run < /tmp/ntsync-compat.patch >/dev/null 2>&1 )
-          rc=$?
-          if [ "${rc}" -ne 0 ]; then
+          if ! ( cd "${KERNEL_TREE}" && patch -p1 --forward --dry-run < /tmp/ntsync-base.patch >/dev/null 2>&1 ) ||
+             ! ( cd "${KERNEL_TREE}" && patch -p1 --forward --dry-run < /tmp/ntsync-compat.patch >/dev/null 2>&1 ); then
             echo "::warning::NTsync patches do not apply cleanly; feature disabled"
-            git -C ws/kernel_platform/kernel checkout -- . || true
-            git -C ws/kernel_platform/kernel clean -fd || true
             exit 1
           fi
-          ( cd ws/kernel_platform/kernel && patch -p1 --forward < /tmp/ntsync-base.patch )
-          ( cd ws/kernel_platform/kernel && patch -p1 --forward < /tmp/ntsync-compat.patch )
-          set -e
-          test -e ws/kernel_platform/kernel/drivers/misc/ntsync.c
-          test -e ws/kernel_platform/kernel/include/uapi/linux/ntsync.h
-          grep -q 'obj-$(CONFIG_NTSYNC)' ws/kernel_platform/kernel/drivers/misc/Makefile
-          grep -q 'config NTSYNC' ws/kernel_platform/kernel/drivers/misc/Kconfig
+          ( cd "${KERNEL_TREE}" && patch -p1 --forward < /tmp/ntsync-base.patch )
+          ( cd "${KERNEL_TREE}" && patch -p1 --forward < /tmp/ntsync-compat.patch )
+          test -e "${KERNEL_TREE}/drivers/misc/ntsync.c"
+          test -e "${KERNEL_TREE}/include/uapi/linux/ntsync.h"
+          grep -q 'obj-$(CONFIG_NTSYNC)' "${KERNEL_TREE}/drivers/misc/Makefile"
+          grep -q 'config NTSYNC' "${KERNEL_TREE}/drivers/misc/Kconfig"
+          bash scripts/kernel_snapshot.sh "${KERNEL_TREE}" "feat: NTsync driver"
 
       - name: Apply nftables netns patch (keep struct net ABI)
         id: feat_nftables
@@ -340,26 +399,30 @@ jobs:
         continue-on-error: true
         run: |
           set -euxo pipefail
-          set +e
-          python3 scripts/apply_nftables_netns_patch.py ws/kernel_platform/kernel
-          rc=$?
-          if [ "${rc}" -ne 0 ]; then
+          KERNEL_TREE=ws/kernel_platform/kernel
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "${rc}" -ne 0 ]; then
+              echo "::warning::nftables step failed (rc=${rc}); rolling back this step only"
+              bash scripts/kernel_rollback.sh "${KERNEL_TREE}" || true
+            fi
+            exit "${rc}"
+          }
+          trap cleanup EXIT
+          if ! python3 scripts/apply_nftables_netns_patch.py "${KERNEL_TREE}"; then
             echo "::warning::nftables patch does not apply to this tree; feature disabled"
-            git -C ws/kernel_platform/kernel checkout -- . || true
-            git -C ws/kernel_platform/kernel clean -fd || true
             exit 1
           fi
-          set -e
           if grep -rq 'net->nft' \
-            ws/kernel_platform/kernel/include/net/netfilter/nf_tables.h \
-            ws/kernel_platform/kernel/net/netfilter/nf_tables_api.c \
-            ws/kernel_platform/kernel/net/netfilter/nf_tables_core.c; then
+            "${KERNEL_TREE}/include/net/netfilter/nf_tables.h" \
+            "${KERNEL_TREE}/net/netfilter/nf_tables_api.c" \
+            "${KERNEL_TREE}/net/netfilter/nf_tables_core.c"; then
             echo "::warning::net->nft references left after patch; feature disabled"
-            git -C ws/kernel_platform/kernel checkout -- . || true
-            git -C ws/kernel_platform/kernel clean -fd || true
             exit 1
           fi
-          grep -q 'u8[[:space:]]*gencursor;' ws/kernel_platform/kernel/include/net/netfilter/nf_tables.h
+          grep -q 'u8[[:space:]]*gencursor;' "${KERNEL_TREE}/include/net/netfilter/nf_tables.h"
+          bash scripts/kernel_snapshot.sh "${KERNEL_TREE}" "feat: nftables netns ABI patch"
 
       - name: Integrate NoMount kernel support
         id: feat_nomount
@@ -369,6 +432,17 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
+          KERNEL_TREE=ws/kernel_platform/kernel
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "${rc}" -ne 0 ]; then
+              echo "::warning::NoMount step failed (rc=${rc}); rolling back this step only"
+              bash scripts/kernel_rollback.sh "${KERNEL_TREE}" || true
+            fi
+            exit "${rc}"
+          }
+          trap cleanup EXIT
           mkdir -p ws
           rm -rf ws/nomount
           git init -q ws/nomount
@@ -377,19 +451,14 @@ jobs:
             || git -C ws/nomount fetch -q --no-tags --depth 200 origin master
           git -C ws/nomount checkout -q "${NOMOUNT_COMMIT}"
           test "$(git -C ws/nomount rev-parse HEAD)" = "${NOMOUNT_COMMIT}"
-          set +e
-          python3 scripts/integrate_nomount.py ws/kernel_platform/kernel ws/nomount/kernel/src
-          rc=$?
-          if [ "${rc}" -ne 0 ]; then
+          if ! python3 scripts/integrate_nomount.py "${KERNEL_TREE}" ws/nomount/kernel/src; then
             echo "::warning::NoMount integration failed; feature disabled"
-            git -C ws/kernel_platform/kernel checkout -- . || true
-            git -C ws/kernel_platform/kernel clean -fd || true
             exit 1
           fi
-          set -e
-          test -e ws/kernel_platform/kernel/fs/nomount/nomount.c
-          grep -q 'fs/nomount/Kconfig' ws/kernel_platform/kernel/fs/Kconfig
-          grep -q 'CONFIG_NOMOUNT' ws/kernel_platform/kernel/fs/Makefile
+          test -e "${KERNEL_TREE}/fs/nomount/nomount.c"
+          grep -q 'fs/nomount/Kconfig' "${KERNEL_TREE}/fs/Kconfig"
+          grep -q 'CONFIG_NOMOUNT' "${KERNEL_TREE}/fs/Makefile"
+          bash scripts/kernel_snapshot.sh "${KERNEL_TREE}" "feat: NoMount kernel support"
 
       - name: Apply CVE-2026-43499 rtmutex fix
         id: feat_cve
@@ -399,15 +468,27 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euxo pipefail
+          KERNEL_TREE=ws/kernel_platform/kernel
+          cleanup() {
+            rc=$?
+            trap - EXIT
+            if [ "${rc}" -ne 0 ]; then
+              echo "::warning::CVE step failed (rc=${rc}); rolling back this step only"
+              bash scripts/kernel_rollback.sh "${KERNEL_TREE}" || true
+            fi
+            exit "${rc}"
+          }
+          trap cleanup EXIT
           gh api "repos/${CVE_FIX_REPO}/contents/CVE-UserNS/cve-2026-43499-rtmutex-6.6.patch?ref=${CVE_FIX_COMMIT}" \
             -H "Accept: application/vnd.github.raw" > /tmp/cve-rtmutex.patch
           grep -q 'waiter_task' /tmp/cve-rtmutex.patch
-          if ! ( cd ws/kernel_platform/kernel && patch -p1 --forward --dry-run < /tmp/cve-rtmutex.patch ); then
+          if ! ( cd "${KERNEL_TREE}" && patch -p1 --forward --dry-run < /tmp/cve-rtmutex.patch ); then
             echo "::warning::CVE-2026-43499 fix does not apply to this tree; skipped"
             exit 1
           fi
-          ( cd ws/kernel_platform/kernel && patch -p1 --forward < /tmp/cve-rtmutex.patch )
-          grep -q 'waiter_task' ws/kernel_platform/kernel/kernel/locking/rtmutex.c
+          ( cd "${KERNEL_TREE}" && patch -p1 --forward < /tmp/cve-rtmutex.patch )
+          grep -q 'waiter_task' "${KERNEL_TREE}/kernel/locking/rtmutex.c"
+          bash scripts/kernel_snapshot.sh "${KERNEL_TREE}" "fix: CVE-2026-43499 rtmutex"
 
       - name: Resolve official APatch manager and matching KernelPatch
         id: apatch
@@ -415,15 +496,18 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          release_json=$(gh api "repos/${APATCH_REPO}/releases/latest")
+          test -n "${APATCH_RELEASE_TAG}" || { echo "::error::apatch_tag is empty"; exit 1; }
+          release_json=$(gh api "repos/${APATCH_REPO}/releases/tags/${APATCH_RELEASE_TAG}")
           tag=$(printf '%s' "${release_json}" | jq -r '.tag_name // empty')
+          test "${tag}" = "${APATCH_RELEASE_TAG}" \
+            || { echo "::error::resolved APatch tag ${tag} != requested ${APATCH_RELEASE_TAG}"; exit 1; }
           asset=$(printf '%s' "${release_json}" \
             | jq -c '[.assets[] | select(.name | endswith(".apk"))] | first')
           apk_name=$(printf '%s' "${asset}" | jq -r '.name // empty')
           apk_url=$(printf '%s' "${asset}" | jq -r '.browser_download_url // empty')
           apk_sha=$(printf '%s' "${asset}" | jq -r '.digest // empty' | sed 's/^sha256://')
-          test -n "${tag}" && test -n "${apk_name}" && test -n "${apk_url}" \
-            || { echo "::error::APatch release has no APK"; exit 1; }
+          test -n "${tag}" && test -n "${apk_name}" && test -n "${apk_url}" && test -n "${apk_sha}" \
+            || { echo "::error::APatch release ${APATCH_RELEASE_TAG} has no APK with sha256 digest"; exit 1; }
 
           version_file=$(gh api \
             "repos/${APATCH_REPO}/contents/app/src/main/cpp/version?ref=${tag}" \
@@ -461,7 +545,7 @@ jobs:
       # so clang must be in place before olddefconfig runs.
       - name: Restore clang
         id: clang-cache
-        uses: actions/cache@v5
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: clang-stock
           key: ${{ runner.os }}-clang-${{ steps.source.outputs.source_version }}-${{ hashFiles('bootwork/boot-meta.json') }}-v1
@@ -538,7 +622,7 @@ jobs:
 
           # Drop the vendor .git before kbuild so setlocalversion cannot add
           # "-dirty" or a new hash to the release string.
-          rm -rf ws/kernel_platform/kernel/.git
+          rm -rf ws/kernel_platform/kernel/.git ws/kernel_platform/kernel/KernelSU/.git
 
           args=(
             --stock bootwork/stock.config
@@ -587,16 +671,82 @@ jobs:
           make ARCH=arm64 LLVM=1 olddefconfig
 
       - name: Verify config and release string
+        env:
+          FEAT_DROIDSPACES: ${{ steps.feat_droidspaces.outcome }}
+          FEAT_CGROUP: ${{ steps.feat_cgroup.outcome }}
+          FEAT_NTSYNC: ${{ steps.feat_ntsync.outcome }}
+          FEAT_NFTABLES: ${{ steps.feat_nftables.outcome }}
+          FEAT_NOMOUNT: ${{ steps.feat_nomount.outcome }}
         run: |
           set -euxo pipefail
           export PATH="${GITHUB_WORKSPACE}/clang-stock/bin:${PATH}"
+          config=ws/kernel_platform/kernel/.config
+          python3 scripts/verify_abi_config.py bootwork/stock.config "${config}"
+          expected_ps="$(jq -r '.boot.expected_page_size // empty' "${GITHUB_WORKSPACE}/profiles/${PROFILE}.json")"
+          case "${expected_ps}" in
+            4096) page_key=ARM64_4K_PAGES ;;
+            16384) page_key=ARM64_16K_PAGES ;;
+            65536) page_key=ARM64_64K_PAGES ;;
+            "") page_key="" ;;
+            *) echo "::error::unsupported profile boot.expected_page_size: ${expected_ps}"; exit 1 ;;
+          esac
+          if [ -n "${page_key}" ]; then
+            grep -q "^CONFIG_${page_key}=y$" "${config}" \
+              || { echo "::error::final config page size does not match profile expected_page_size=${expected_ps}"; exit 1; }
+          fi
           cd ws/kernel_platform/kernel
-          grep -q '^CONFIG_KALLSYMS=y' .config
-          grep -q '^CONFIG_KALLSYMS_ALL=y' .config
-          grep -q '^CONFIG_MODULES=y' .config
-          grep -q '^CONFIG_MODVERSIONS=y' .config
-          grep -q '^# CONFIG_TRIM_UNUSED_KSYMS is not set' .config
-          grep -q '^# CONFIG_KASAN is not set' .config || true
+          assert_cfg() {
+            sym="$1"; val="$2"
+            if ! grep -q "^CONFIG_${sym}=${val}$" .config; then
+              echo "::error::expected CONFIG_${sym}=${val} missing from final .config"
+              exit 1
+            fi
+          }
+          assert_unset() {
+            sym="$1"
+            if ! grep -q "^# CONFIG_${sym} is not set$" .config; then
+              echo "::error::expected CONFIG_${sym} to be disabled in final .config"
+              exit 1
+            fi
+          }
+          assert_cfg KALLSYMS y
+          assert_cfg KALLSYMS_ALL y
+          assert_cfg MODULES y
+          assert_cfg MODVERSIONS y
+          assert_unset TRIM_UNUSED_KSYMS
+          assert_unset KASAN
+          if [ "${ENABLE_DROIDSPACES}" = "true" ] && [ "${FEAT_DROIDSPACES}" = "success" ]; then
+            for sym in SYSVIPC POSIX_MQUEUE IPC_NS PID_NS DEVTMPFS MACVLAN USER_NS; do
+              assert_cfg "${sym}" y
+            done
+          fi
+          if [ "${ENABLE_CGROUP_LIMITS}" = "true" ] && [ "${FEAT_CGROUP}" = "success" ]; then
+            assert_cfg CFS_BANDWIDTH y
+            assert_cfg CGROUP_PIDS y
+          fi
+          if [ "${ENABLE_NTSYNC}" = "true" ] && [ "${FEAT_NTSYNC}" = "success" ]; then
+            assert_cfg NTSYNC y
+          fi
+          if [ "${ENABLE_NFTABLES}" = "true" ] && [ "${FEAT_NFTABLES}" = "success" ]; then
+            assert_cfg NF_TABLES y
+            assert_cfg NF_TABLES_INET y
+            assert_cfg NFT_NAT y
+          fi
+          if [ "${ENABLE_NOMOUNT}" = "true" ] && [ "${FEAT_NOMOUNT}" = "success" ]; then
+            assert_cfg NOMOUNT y
+          fi
+          if [ "${ENABLE_EXTRAS}" = "true" ]; then
+            assert_cfg NTFS3_FS y
+            assert_cfg NETFILTER_XT_TARGET_HL y
+          fi
+          if [ "${ENABLE_USB_SERIAL}" = "true" ]; then
+            assert_cfg USB_SERIAL y
+            assert_cfg USB_SERIAL_FTDI_SIO y
+          fi
+          if [ "${ENABLE_BBR_DEFAULT}" = "true" ]; then
+            assert_cfg DEFAULT_TCP_CONG '"bbr"'
+            assert_cfg DEFAULT_FQ y
+          fi
           computed="$(make -s ARCH=arm64 LLVM=1 kernelrelease)"
           echo "kernelrelease: ${computed}"
           test "${computed}" = "${KERNEL_RELEASE}"
@@ -709,10 +859,10 @@ jobs:
           APATCH_MANAGER_APK_SHA256: ${{ steps.apatch.outputs.apk_sha256 }}
         run: |
           set -euxo pipefail
+          test -n "${APATCH_MANAGER_APK_URL}"
+          test -n "${APATCH_MANAGER_APK_SHA256}"
           curl -fL --retry 3 --retry-all-errors -o APatch-manager.apk "${APATCH_MANAGER_APK_URL}"
-          if [ -n "${APATCH_MANAGER_APK_SHA256}" ]; then
-            echo "${APATCH_MANAGER_APK_SHA256}  APatch-manager.apk" | sha256sum -c -
-          fi
+          echo "${APATCH_MANAGER_APK_SHA256}  APatch-manager.apk" | sha256sum -c -
           ls -lh APatch-manager.apk
 
       - name: Write build info
@@ -726,6 +876,9 @@ jobs:
           SOURCE_REPO: ${{ steps.source.outputs.source_repo }}
           SOURCE_REF: ${{ steps.source.outputs.source_ref }}
           SOURCE_STRATEGY: ${{ steps.source.outputs.source_strategy }}
+          MODULES_REPO: ${{ steps.vendor_modules.outputs.modules_repo }}
+          MODULES_REF: ${{ steps.vendor_modules.outputs.modules_commit }}
+          MODULES_REQUESTED_REF: ${{ steps.vendor_modules.outputs.modules_requested_ref }}
           APATCH_TAG: ${{ steps.apatch.outputs.manager_tag }}
           APATCH_APK_NAME: ${{ steps.apatch.outputs.apk_name }}
           APATCH_APK_URL: ${{ steps.apatch.outputs.apk_url }}
@@ -750,6 +903,9 @@ jobs:
             echo "source_repo: ${SOURCE_REPO}"
             echo "source_ref: ${SOURCE_REF}"
             echo "source_strategy: ${SOURCE_STRATEGY}"
+            echo "modules_repo: ${MODULES_REPO}"
+            echo "modules_ref: ${MODULES_REF}"
+            echo "modules_requested_ref: ${MODULES_REQUESTED_REF}"
             echo "root_manager: APatch"
             echo "apatch_manager: ${APATCH_TAG}"
             echo "apatch_manager_apk: ${APATCH_APK_NAME}"
@@ -778,9 +934,9 @@ jobs:
           } | tee build-info.txt
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: boot-kernel-${{ inputs.profile }}-${{ inputs.variant }}-${{ github.run_number }}
+          name: boot-kernel-${{ inputs.profile }}-${{ inputs.variant }}-${{ github.run_number }}-${{ github.run_attempt }}
           if-no-files-found: error
           retention-days: 14
           path: |
@@ -814,7 +970,11 @@ jobs:
             echo "- source 解析方式: \`${SOURCE_STRATEGY:-${{ steps.source.outputs.source_strategy }}}\`"
             echo "- APatch manager: ${APATCH_TAG}, KernelPatch ${KP_VERSION:-${{ steps.apatch.outputs.kp_version }}}"
             echo
-            echo "刷入：\`fastboot flash boot boot-${BUILD_DATE}-${VARIANT}-prepatch.img\`"
+            if [ "${PRE_PATCH_APATCH}" = "true" ]; then
+              echo "刷入：\`fastboot flash boot boot-${BUILD_DATE}-${VARIANT}-prepatch.img\`"
+            else
+              echo "刷入：\`fastboot flash boot boot-${BUILD_DATE}-${VARIANT}.img\`（未预修补，APatch 需自行修补）"
+            fi
             echo
             echo "如果某个功能补丁不适配该源码树，构建会自动跳过并在 build-info.txt 中标记为 false。"
           } > release-notes.md

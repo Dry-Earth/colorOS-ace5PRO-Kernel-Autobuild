@@ -6,7 +6,10 @@ name: Build matrix (SukiSU + SUSFS full · 403/408/505/861)
 #
 # 源码匹配情况：
 #   408/861 —— 精确匹配（OnePlusOSS 有公开同步 commit）
-#   403/505 —— 无公开 commit，用 408 源码（6bae970）逼近
+#   403/505 —— 无公开 commit，用 408 源码/408 vendor 模块（6bae970 / b27ee20f）逼近
+#
+# 所有输入（boot.img sha256、kernel source commit、vendor modules commit、
+# common commit）都在矩阵中固定。
 
 on:
   workflow_dispatch:
@@ -21,31 +24,44 @@ jobs:
       matrix:
         include:
           - version: "403"
-            boot_url: "https://github.com/Dry-Earth/ace5PRO-Kernel-Autobuild/releases/download/boot-source/colorOS403boot.img"
+            profile: hummer-coloros15
+            boot_asset: "colorOS403boot.img"
+            boot_sha256: "4d9082f89a0648b459a89ee12dfe60ba33a753149e08defb8b5c3f3306f8d842"
             source_ref: "6bae970075977590e85bc23e5f6e2eebf924700b"
+            modules_ref: "b27ee20f8c5696602069aeb3c998c1635ae16c83"
             overlay_common: false
             common_ref: ""
           - version: "408"
-            boot_url: "https://github.com/Dry-Earth/ace5PRO-Kernel-Autobuild/releases/download/boot-source/colorOS408boot.img"
+            profile: hummer-coloros15
+            boot_asset: "colorOS408boot.img"
+            boot_sha256: "9f7be9cbe7f1457acf964f653b4eb70acf3ecb02eb2b20a0a0acd59544aa410d"
             source_ref: "6bae970075977590e85bc23e5f6e2eebf924700b"
+            modules_ref: "b27ee20f8c5696602069aeb3c998c1635ae16c83"
             overlay_common: false
             common_ref: ""
           - version: "505"
-            boot_url: "https://github.com/Dry-Earth/ace5PRO-Kernel-Autobuild/releases/download/boot-source/colorOS505boot.img"
+            profile: hummer-coloros15
+            boot_asset: "colorOS505boot.img"
+            boot_sha256: "b6398233e368b0d2c8fcb7accde6cd38c840d75357b779cf2587381f7f6b7558"
             source_ref: "6bae970075977590e85bc23e5f6e2eebf924700b"
+            modules_ref: "b27ee20f8c5696602069aeb3c998c1635ae16c83"
             overlay_common: false
             common_ref: ""
           - version: "861"
-            boot_url: "https://github.com/Dry-Earth/ace5PRO-Kernel-Autobuild/releases/download/boot-source/colorOS861boot.img"
+            profile: hummer-coloros15-861
+            boot_asset: "colorOS861boot.img"
+            boot_sha256: "a04294d5760d7bdd98215bb42af9b40d3c9e939ef87a7fb1f32eded7cda57c1f"
             source_ref: "45fb33e6c048097dcbe9c308b7ae825b467381c9"
+            modules_ref: "1b40d2471752412fa8e71c1a7bf7c41dc2c3a5ec"
             overlay_common: true
             common_ref: "775f14a7576b024e3e7f454891af4bd45960d2ae"
     uses: ./.github/workflows/build-sukisu-full.yml
-    secrets: inherit
     with:
-      boot_url: ${{ matrix.boot_url }}
-      source_ref: ${{ matrix.source_ref }}
-      profile: hummer-coloros15
+      boot_url: "https://github.com/${{ github.repository }}/releases/download/boot-source/${{ matrix.boot_asset }}"
+      boot_sha256: ${{ matrix.boot_sha256 }}
+      profile: ${{ matrix.profile }}
       variant: sukisu-susfs-full-${{ matrix.version }}
+      source_ref: ${{ matrix.source_ref }}
+      modules_ref: ${{ matrix.modules_ref }}
       overlay_common: ${{ matrix.overlay_common }}
       common_ref: ${{ matrix.common_ref }}

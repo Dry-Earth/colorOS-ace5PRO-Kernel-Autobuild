@@ -53,6 +53,8 @@ _PAGE_KEYS = ("ARM64_4K_PAGES", "ARM64_16K_PAGES", "ARM64_64K_PAGES")
 # --------------------------------------------------------------------------
 
 # 功能组前缀：该功能域内任何差异都视为预期。
+# 注意不要把整个 NETFILTER / DEFAULT_ / KSU 之外的通用域放进来；前缀越宽，
+# 白名单越容易掩盖真实漂移。
 WHITELIST_PREFIXES = (
     # root 管理器：SukiSU/KSU 驱动 + SUSFS（KSU_SUSFS_*）+ KPM
     "KSU", "KPM",
@@ -60,9 +62,9 @@ WHITELIST_PREFIXES = (
     "NOMOUNT", "NTSYNC",
     # Baseband-guard LSM（BBG / BBG_BLOCK_BOOT / BBG_BLOCK_RECOVERY）
     "BBG",
-    # nftables + netfilter 扩展 + ipset + ip6tables
-    "NFT", "NF_TABLES", "NF_LOG", "NF_DUP_NETDEV", "NF_FLOW_TABLE",
-    "IP_SET", "IP6_NF", "NETFILTER",
+    # nftables + netfilter 扩展 + ipset + ip6tables（逐项，不放开整个 NETFILTER 域）
+    "NFT_", "NF_TABLES", "NF_LOG", "NF_DUP_NETDEV", "NF_FLOW_TABLE",
+    "IP_SET", "IP6_NF", "NETFILTER_XT_", "NETFILTER_NETLINK_OSF",
     # usb-serial 驱动族（built-in）
     "USB_SERIAL",
     # Droidspaces 所需 System V IPC
@@ -71,8 +73,6 @@ WHITELIST_PREFIXES = (
     "NTFS3", "DEVTMPFS", "TMPFS_", "MACVLAN", "POSIX_MQUEUE",
     # 版本号（LOCALVERSION / LOCALVERSION_AUTO）
     "LOCALVERSION",
-    # 网络默认拥塞控制 / 队列调度（BBR：DEFAULT_BBR 等）
-    "DEFAULT_",
     # 关闭 debug：KASAN / KFENCE / KUNIT / UBSAN
     "KASAN", "KFENCE", "KUNIT", "UBSAN",
 )
@@ -81,8 +81,10 @@ WHITELIST_PREFIXES = (
 WHITELIST_EXACT = frozenset((
     # cgroup limits
     "CFS_BANDWIDTH", "CGROUP_PIDS",
-    # BBR 的队列调度默认项
+    # BBR 的拥塞控制 / 队列调度默认 choice
     "NET_SCH_DEFAULT",
+    "DEFAULT_BBR", "DEFAULT_FQ", "DEFAULT_CUBIC", "DEFAULT_PFIFO_FAST",
+    "DEFAULT_TCP_CONG", "DEFAULT_NET_SCH",
     # namespace（extras）
     "PID_NS", "USER_NS", "IPC_NS",
     # macvlan 的 companion
@@ -91,24 +93,26 @@ WHITELIST_EXACT = frozenset((
     "TRIM_UNUSED_KSYMS", "UNUSED_KSYMS_WHITELIST",
     # Baseband-guard：CONFIG_LSM 追加 baseband_guard
     "LSM",
+    # 编译工具链探测项
+    "RUST", "RUST_IS_AVAILABLE",
     # vendor 平台默认开启项，被 olddefconfig 显式化（非我们主动改动）
     "OPLUS_SCHED_GROUP_OPT", "OPLUS_SYSTEM_KERNEL_QCOM",
 ))
 
 # 子串匹配：debug/test 关闭后的级联移除项（KASAN/KFENCE/KUNIT/UBSAN 依赖消失）。
+# 避免使用 "_TEST" / "TEST_" / "RUST" 这类过宽的通用子串。
 WHITELIST_SUBSTR = (
     "KUNIT",          # *_KUNIT_TEST / *_KUNIT / *_KUNIT_TESTS
-    "_TEST",          # *_TEST
-    "TEST_",          # TEST_*
-    "RUST",           # RUST / RUST_IS_AVAILABLE
-    "SCMVERSION",     # MODULE_SCMVERSION
+    "UBSAN",          # TEST_UBSAN / UBSAN_*
+    "MODULE_SCMVERSION",
     "STACKDEPOT",     # STACKDEPOT_ALWAYS_INIT
     "CC_CAN_LINK",    # CC_CAN_LINK / CC_CAN_LINK_STATIC
     "CC_HAS_UBSAN",   # CC_HAS_UBSAN_ARRAY_BOUNDS
-    "REGMAP_BUILD", "REGMAP_RAM",
+    "REGMAP_",        # REGMAP_BUILD / REGMAP_RAM / REGMAP_KUNIT
     "UAPI_HEADER",    # UAPI_HEADER_TEST
-    "SND_SOC_TOPOLOGY_BUILD", "SND_SOC_UTILS",
+    "SND_SOC_TOPOLOGY", "SND_SOC_UTILS",
     "HMBIRD_SCHED",   # vendor 调度器，随 debug 关闭级联移除
+    "NETDEV_ADDR_LIST_TEST",
 )
 
 _NOT_SET = re.compile(r"^# CONFIG_([A-Za-z0-9_]+) is not set$")

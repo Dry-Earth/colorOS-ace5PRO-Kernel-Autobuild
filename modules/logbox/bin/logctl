@@ -174,11 +174,14 @@ EOF
 }
 
 clean_cmd() {
-    mode=${1:---all}
-    shift 2>/dev/null || true
+    mode="--all"
     yes=0
     for arg in "$@"; do
-        [ "$arg" = "--yes" ] && yes=1
+        case "$arg" in
+            --all|--kernel|--app) mode="$arg" ;;
+            --yes) yes=1 ;;
+            *) echo "错误: 未知参数 $arg" >&2; exit 2 ;;
+        esac
     done
     if [ "$yes" != "1" ]; then
         echo "拒绝执行: 清理会删除日志，请加 --yes。" >&2

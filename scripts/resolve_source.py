@@ -71,8 +71,13 @@ def try_api(path: str, raw: bool = False):
     try:
         return api(path, raw=raw)
     except urllib.error.HTTPError as exc:
-        if exc.code in (403, 404, 422) or exc.code >= 500:
+        if exc.code in (404, 422) or exc.code >= 500:
             return None
+        if exc.code in (403, 429):
+            raise RuntimeError(
+                f"GitHub API returned HTTP {exc.code} for {path} "
+                "(rate limit or permission error); refusing to treat it as 'not found'"
+            ) from exc
         raise
 
 
@@ -105,7 +110,7 @@ def auto_match(repo: str, profile: dict, target_version: str) -> tuple[str, str,
     candidates = []
     for branch in branches:
         name = branch.get("name", "")
-        if filters and not any(re.search(pattern, name) for pattern in filters):
+        if filters and not any(re.search(re.escape(pattern), name) for pattern in filters):
             continue
         candidates.append((name, branch.get("commit", {}).get("sha", "")))
 

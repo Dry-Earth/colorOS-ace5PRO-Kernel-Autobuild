@@ -1,7 +1,7 @@
 {
   "device": "hummer",
   "device_name": "OnePlus Ace 5 Pro (PKR110)",
-  "rom": "ColorOS 15",
+  "rom": "ColorOS 15 (PKR110_15.0.0.408 baseline)",
   "boot": {
     "expected_version": "6.6.30",
     "expected_page_size": 4096
@@ -19,7 +19,7 @@
   },
   "modules": {
     "repo": "OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750",
-    "ref": "oneplus/sm8750_v_15.0.0_oneplus_ace5_pro",
-    "note": "Public kernel tree keeps vendor/oplus as symlinks; the vendor drivers and the qcom devicetree live in this companion repo."
+    "ref": "b27ee20f8c5696602069aeb3c998c1635ae16c83",
+    "note": "Pinned to PKR110_15.0.0.408(CN01) sync, matching source.pinned_ref. Override with modules_ref for other ROM versions; do not use a floating branch."
   }
 }

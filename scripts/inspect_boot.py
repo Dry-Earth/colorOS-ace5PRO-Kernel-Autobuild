@@ -8,8 +8,9 @@ kernel source tree to check out.
 
 Supported: boot header v0-v4 (v3/v4 are the only ones that matter for GKI
 devices).  The kernel must be stored uncompressed, which is the normal layout
-for ARM64 GKI boot.img.  If a vendor compressed the kernel we fall back to
-reporting only the header; the workflow can then use magiskboot.
+for ARM64 GKI boot.img.  Compressed kernels are NOT supported: this script
+fails with an error, and callers must decompress the kernel first (for example
+with ``magiskboot decompress``) before running the pipeline.
 """
 
 from __future__ import annotations

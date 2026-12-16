@@ -28,12 +28,14 @@ make Image → magiskboot repack → 预修补（APatch 或 SukiSU 内置驱动�
 GitHub Release
 ```
 
-仓库有两个工作流，走同一条 boot.img 驱动流程，只在最后「root 方案」不同：
+仓库有 4 个工作流，构建类工作流走同一条 boot.img 驱动流程，只在最后「root 方案」不同：
 
-| 工作流 | 文件 | root 方案 |
+| 工作流 | 文件 | 作用 |
 |---|---|---|
 | Build boot-driven kernel (APatch) | `.github/workflows/build.yml` | KernelPatch 预修补 + APatch 管理器 |
-| Build boot-driven kernel (SukiSU Nova + SUSFS full) | `.github/workflows/build-sukisu-full.yml` | 内置 KernelSU 驱动（SukiSU-Nova）+ SUSFS v2.4.0 + KPM |
+| Build boot-driven kernel (SukiSU Nova + SUSFS full) | `.github/workflows/build-sukisu-full.yml` | 内置 KernelSU 驱动（SukiSU-Nova）+ SUSFS v2.4.0 + KPM（reusable） |
+| Build matrix (SukiSU + SUSFS full · 403/408/505/861) | `.github/workflows/build-sukisu-matrix.yml` | 一次触发并行构建多个 ColorOS 版本 |
+| Collect official boot images (PKR110) | `.github/workflows/collect-boot.yml` | 从一加官方包提取 boot.img 到 `boot-source` Release |
 
 ## 源码布局：内核树 + vendor 叠加
 
@@ -115,10 +117,14 @@ SukiSU + SUSFS + KPM 全开变体（默认 root 管理器为 SukiSU-Nova）：
 ```text
 Actions → Build boot-driven kernel (SukiSU Nova + SUSFS full) → Run workflow
 boot_url:   https://.../colorOS403boot.img
+boot_sha256: <可选但强烈建议填写>
 profile:    hummer-coloros15
 variant:    sukisu-susfs-full
-sukisu_ref: builtin-new   # 内置驱动分支（带 CONFIG_KSU_SUSFS / INLINE_HOOK）
+# sukisu_ref 默认固定为 builtin-new 分支 commit 5a3ec414...；
+# sukisu_manager_tag 默认 v3.0.0（需与驱动匹配，带 CONFIG_KSU_SUSFS / INLINE_HOOK）
 ```
+
+> 需要 `enable_susfs=true` 时，SUSFS 补丁/adapter 失败会直接终止构建，不再静默降级为无 SUSFS；只有显式设置 `enable_susfs=false` 才会走 SukiSU 无 SUSFS 配置。
 
 `workflow_dispatch` 不支持直接上传文件，所以“上传”实际上是：
 
@@ -139,14 +145,16 @@ gh release upload boot-source ./colorOS403boot.img --repo <owner>/<repo>
 
 `.github/workflows/build-sukisu-matrix.yml` 一次触发并行产出多个 ColorOS 版本内核，每个版本调用 reusable 的 `build-sukisu-full.yml`，自动映射 boot 资产与源码 commit：
 
-| 版本 | boot 资产 | source_ref | 内核 | 匹配度 |
-|---|---|---|---|---|
-| 403 | `colorOS403boot.img` | `6bae970`（408） | 6.6.30 | 逼近（403 无公开 commit） |
-| 408 | `colorOS408boot.img` | `6bae970` | 6.6.30 | 精确 |
-| 505 | `colorOS505boot.img` | `6bae970`（408） | 6.6.30 | 逼近，需真机验证 |
-| 861 | `colorOS861boot.img` | `45fb33e6` | 6.6.66 | 精确 |
+| 版本 | boot 资产 | boot SHA-256 锁定 | source_ref | modules_ref | 内核 | 匹配度 |
+|---|---|---|---|---|---|---|
+| 403 | `colorOS403boot.img` | ✅ | `6bae970`（408） | `b27ee20f`（408） | 6.6.30 | 逼近（403 无公开 commit） |
+| 408 | `colorOS408boot.img` | ✅ | `6bae970` | `b27ee20f` | 6.6.30 | 精确 |
+| 505 | `colorOS505boot.img` | ✅ | `6bae970`（408） | `b27ee20f`（408） | 6.6.30 | 逼近，需真机验证 |
+| 861 | `colorOS861boot.img` | ✅ | `45fb33e6` | `1b40d247` | 6.6.66 | 精确（叠加 common `775f14a7`） |
 
-boot 资产由 `.github/workflows/collect-boot.yml` 从一加官方 CDN 采集：861 为 EDL 整包（`unzip` 抽 `IMAGES/boot.img`），505/408 为 OTA 全量包（`payload-dumper-go` 抽 boot 分区），403 为既有资产；全部落在 `boot-source` Release。
+矩阵中每个版本的 `boot_sha256`、`source_ref`、`modules_ref` 都固定，不允许 branch tip 漂移。
+
+boot 资产由 `.github/workflows/collect-boot.yml` 从一加官方 CDN 采集：861 为 EDL 整包（`unzip` 抽 `IMAGES/boot.img`），505/408 为 OTA 全量包（`payload-dumper-go` 抽 boot 分区，工具 tarball 已固定 sha256），403 为既有资产；全部落在动态解析/自动创建的 `boot-source` Release。
 
 ## Profile
 
@@ -163,9 +171,15 @@ boot 资产由 `.github/workflows/collect-boot.yml` 从一加官方 CDN 采集�
     "auto_match": true,
     "use_boot_commit": true,
     "branch_filter": ["ace5_pro"]
+  },
+  "modules": {
+    "repo": "OnePlusOSS/android_kernel_modules_and_devicetree_oneplus_sm8750",
+    "ref": "b27ee20f8c5696602069aeb3c998c1635ae16c83"
   }
 }
 ```
+
+另有 `profiles/hummer-coloros15-861.json`（6.6.66 / 861 同步，矩阵构建 861 时使用；手动构建 861 时请选择该 profile 并勾选 `overlay_common=true`）。profile 中的 `boot.expected_version` 与 `boot.expected_page_size` 会在构建时强制校验。
 
 源码解析顺序：
 
@@ -173,6 +187,7 @@ boot 资产由 `.github/workflows/collect-boot.yml` 从一加官方 CDN 采集�
 2. boot 里的 `g<sha>`，如果在 `source.repo` 中查得到
 3. `source.pinned_ref`（推荐，稳定可复现）
 4. `source.auto_match`：扫描 `branch_filter` 匹配的分支，找 Makefile 版本与 boot 一致的最近 commit
+5. `modules.ref` 同样建议固定 40 位 commit；也可用 workflow 输入 `modules_ref` 按版本覆盖（不要用浮动分支）
 
 对 OnePlus 这类厂商树，boot 里的 `g<sha>` 往往是高通内部 commit，公开仓库查不到；此时会落到 `pinned_ref`。
 
@@ -190,7 +205,7 @@ boot 资产由 `.github/workflows/collect-boot.yml` 从一加官方 CDN 采集�
 
 SukiSU 变体额外叠加了：
 
-- **SUSFS v2.4.0**：来自 `simonpunk/susfs4ksu` 的 `gki-android15-6.6` 分支（commit `30b9dc77`）。上游补丁基于 android15-6.6（6.6.143），与本仓库的 ColorOS 树有差异，`scripts/adapt_susfs_patch.py` 会按内核版本在应用前做适配：
+- **SUSFS v2.4.0**：来自 `simonpunk/susfs4ksu` 的 `gki-android15-6.6` 分支（commit `30b9dc77`）；启用 `enable_susfs=true` 时适配或打补丁失败会直接终止构建，不再降级。上游补丁基于 android15-6.6（6.6.143），与本仓库的 ColorOS 树有差异，`scripts/adapt_susfs_patch.py` 会按内核版本在应用前做适配：
   - **6.6.30（403/408/505，msm-kernel）**：去掉不存在的 `<trace/hooks/fs.h>`、`<linux/dma-buf.h>`、`<linux/zswap.h>` 三个 include 上下文；重写 `show_smaps_rollup()` 的 "Case 4" hunk（无花括号形式）；删除 `show_map_vma()` 里不存在的 `__fold_filemap_fixup_entry()`（16K folding 是 6.6.143+ 才有的 helper，6.6.30 用 `__VM_NO_COMPAT` 跳过 + `VMA_PAD_START` 填充）。
   - **6.6.66（861，GKI common 叠加）**：common 层已含上述 vendor hooks / 16K 助手，只需去掉 `<linux/dma-buf.h>` 一处 include 上下文。
   - 保留 `handle_selinux_setprocattr` 的 EINVAL 兜底，避免 isolated_app/WebView 的 setcon 被 SUSFS 拦截导致白屏。
@@ -223,7 +238,7 @@ CONFIG_UNUSED_KSYMS_WHITELIST="abi_symbollist.raw"
 
 ## 已知限制
 
-- 只支持未压缩 kernel 的 boot.img（ARM64 GKI 常见布局）；压缩 kernel 需要先 `magiskboot decompress`
+- 只支持未压缩 kernel 的 boot.img（ARM64 GKI 常见布局）；`inspect_boot.py` 不支持压缩 kernel，压缩过的需要先 `magiskboot decompress` 并修改流程，不会自动兜底
 - 只处理 `boot.img`，不处理 `vendor_boot.img` / `init_boot.img`
 - 只编译 `Image`，不编译 vendor 模块；刷入后 vendor_dlkm 仍是原厂
 - 不做 SuperKey 预置，APatch 走管理器签名验证模式
@@ -286,7 +301,9 @@ scripts/verify_abi_config.py           config 双守卫（ABI 硬约束 + 白名
 scripts/apply_*.py                     功能补丁
 scripts/integrate_nomount.py           NoMount 内核源码接入
 scripts/integrate_baseband_guard.py    Baseband-guard LSM 接入（可选，默认关）
-scripts/try_patch.sh                   补丁应用/回滚
+scripts/try_patch.sh                   单补丁应用/失败回滚
+scripts/kernel_snapshot.sh             每个成功补丁后提交内核树快照（回滚基线）
+scripts/kernel_rollback.sh             失败时只回滚当前步骤到上一快照
 modules/                               辅助模块 zip
 ```
 

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Build the final .config from the official LineageOS config + our fragment.
+"""Build the final .config from the stock boot.img config + our fragments.
 
-The official config is extracted from the matching boot.img by CI, so it always
+The stock config is extracted from the matching boot.img by CI, so it always
 carries the right kernel version, BTF options and vendor Kconfig state.  We only
 remove the LOCALVERSION lines and overlay the config fragments.
 """
