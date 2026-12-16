@@ -306,6 +306,7 @@ scripts/try_patch.sh                   单补丁应用/失败回滚
 scripts/kernel_snapshot.sh             每个成功补丁后提交内核树快照（回滚基线）
 scripts/kernel_rollback.sh             失败时只回滚当前步骤到上一快照
 modules/                               辅助模块 zip
+docs/coloros-system-ram-and-debloat.md ColorOS 系统精简与开机内存优化指南（仅系统侧，不动内核）
 ```
 
 ## 致谢
