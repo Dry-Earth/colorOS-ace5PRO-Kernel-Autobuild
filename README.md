@@ -28,13 +28,14 @@ make Image → magiskboot repack → 预修补（APatch 或 SukiSU 内置驱动�
 GitHub Release
 ```
 
-仓库有 4 个工作流，构建类工作流走同一条 boot.img 驱动流程，只在最后「root 方案」不同：
+仓库有 5 个工作流，构建类工作流走同一条 boot.img 驱动流程，只在最后「root 方案」不同：
 
 | 工作流 | 文件 | 作用 |
 |---|---|---|
 | Build boot-driven kernel (APatch) | `.github/workflows/build.yml` | KernelPatch 预修补 + APatch 管理器 |
 | Build boot-driven kernel (SukiSU Nova + SUSFS full) | `.github/workflows/build-sukisu-full.yml` | 内置 KernelSU 驱动（SukiSU-Nova）+ SUSFS v2.4.0 + KPM（reusable） |
 | Build matrix (SukiSU + SUSFS full · 403/408/505/861) | `.github/workflows/build-sukisu-matrix.yml` | 一次触发并行构建多个 ColorOS 版本 |
+| Auto build on SukiSU manager update | `.github/workflows/build-on-manager-update.yml` | 每天北京时间凌晨 1 点检查 SukiSU-Nova 最新 Release，有更新且未构建过时自动触发矩阵构建并发布 |
 | Collect official boot images (PKR110) | `.github/workflows/collect-boot.yml` | 从一加官方包提取 boot.img 到 `boot-source` Release |
 
 ## 源码布局：内核树 + vendor 叠加

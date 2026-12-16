@@ -1,0 +1,70 @@
+name: Auto build on SukiSU manager update
+
+# 每天凌晨 1 点（北京时间 UTC+8，对应 17:00 UTC）检查 SukiSU-Nova 最新 Release。
+# 如果该管理器 tag 还没有对应的构建 Release，就使用 builtin-new 分支最新
+# commit 作为驱动，触发 build-sukisu-matrix.yml 构建 403/408/505/861 全部版本
+# （SukiSU + SUSFS 全开并自动发布 GitHub Release）。
+#
+# 也可以在 Actions 页面手动 Run workflow 立即检查一次。
+
+on:
+  schedule:
+    - cron: "0 17 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: manager-update-watch
+  cancel-in-progress: false
+
+env:
+  SUKISU_REPO: SukiSU-Nova/SukiSU-Nova
+  SUKISU_DRIVER_BRANCH: builtin-new
+  MATRIX_WORKFLOW: build-sukisu-matrix.yml
+
+jobs:
+  check-and-dispatch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check latest SukiSU manager and dispatch matrix build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          release_json=$(gh api "repos/${SUKISU_REPO}/releases/latest")
+          tag=$(printf '%s' "${release_json}" | jq -r '.tag_name // empty')
+          test -n "${tag}" || { echo "::error::latest SukiSU release has no tag"; exit 1; }
+          echo "latest manager tag: ${tag}"
+
+          published=$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+            | jq -r --arg t "${tag}" \
+              '[.[] | select((.body // "") | contains("默认管理器 " + $t + "）"))] | length')
+          echo "releases already built for ${tag}: ${published}"
+
+          active=$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/${MATRIX_WORKFLOW}/runs?per_page=100" \
+            | jq -r '[.workflow_runs[] | select(.status == "in_progress" or .status == "queued")] | length')
+          echo "active matrix runs: ${active}"
+
+          if [ "${published}" -gt 0 ]; then
+            echo "::notice::manager ${tag} already has a published build; nothing to do"
+            exit 0
+          fi
+          if [ "${active}" -gt 0 ]; then
+            echo "::notice::a matrix build is already in progress; skipping this check"
+            exit 0
+          fi
+
+          driver_commit=$(gh api "repos/${SUKISU_REPO}/commits/${SUKISU_DRIVER_BRANCH}" | jq -r '.sha // empty')
+          printf '%s' "${driver_commit}" | grep -Eq '^[0-9a-f]{40}$' \
+            || { echo "::error::cannot resolve ${SUKISU_REPO}@${SUKISU_DRIVER_BRANCH}"; exit 1; }
+          echo "driver commit: ${driver_commit}"
+
+          gh workflow run "${MATRIX_WORKFLOW}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            -f "sukisu_manager_tag=${tag}" \
+            -f "sukisu_ref=${driver_commit}"
+          echo "::notice::dispatched ${MATRIX_WORKFLOW} for manager ${tag} (driver ${driver_commit})"
